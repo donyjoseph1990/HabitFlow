@@ -1,0 +1,109 @@
+name: Build HabitFlow APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Compute Version
+        run: |
+          VER_CODE=$((100 + GITHUB_RUN_NUMBER))
+          VER_NAME="1.0.${GITHUB_RUN_NUMBER}"
+          echo "HF_VERSION_CODE=${VER_CODE}" >> "$GITHUB_ENV"
+          echo "HF_VERSION_NAME=${VER_NAME}" >> "$GITHUB_ENV"
+          echo "Version: ${VER_NAME} (code ${VER_CODE})"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle 9.1.0
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.1.0"
+          cache-provider: basic
+
+      - name: Ensure Android SDK 36
+        run: |
+          SDK_BIN="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_BIN" --licenses > /dev/null || true
+          "$SDK_BIN" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Check Keystore Secrets
+        id: ks
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$RUNNER_TEMP/hf-release.jks"
+            echo "has_ks=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_ks=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Keystore secrets missing. Building Debug APK for Build 1."
+          fi
+
+      - name: Build Signed Release APK
+        if: steps.ks.outputs.has_ks == 'true'
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/hf-release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Build Debug APK (No Keystore Yet)
+        if: steps.ks.outputs.has_ks != 'true'
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Prepare & Publish GitHub Release (Signed)
+        if: steps.ks.outputs.has_ks == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          mkdir -p dist
+          APK_NAME="HabitFlow-v${HF_VERSION_NAME}.apk"
+          cp "app/build/outputs/apk/release/app-release.apk" "dist/${APK_NAME}"
+          python3 -c 'import json, os; vc=int(os.environ["HF_VERSION_CODE"]); vn=os.environ["HF_VERSION_NAME"]; repo=os.environ["REPO"]; msg=(os.environ.get("COMMIT_MSG") or "").strip().splitlines(); notes=msg[0] if msg else f"HabitFlow v{vn}"; apk=f"HabitFlow-v{vn}.apk"; json.dump({"versionCode":vc,"versionName":vn,"apkUrl":f"https://github.com/{repo}/releases/download/v{vn}/{apk}","notes":notes}, open("dist/update.json","w",encoding="utf-8"), indent=2, ensure_ascii=False)'
+          TAG="v${HF_VERSION_NAME}"
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" "dist/${APK_NAME}" "dist/update.json" \
+            --title "HabitFlow ${TAG}" \
+            --notes "Automatic signed release ${TAG}" \
+            --latest
+
+      - name: Upload Signed APK Artifact
+        if: steps.ks.outputs.has_ks == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/HabitFlow-v${{ env.HF_VERSION_NAME }}.apk
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload Debug APK Artifact
+        if: steps.ks.outputs.has_ks != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          path: app/build/outputs/apk/debug/app-debug.apk
+          archive: false
+          if-no-files-found: error
+
+      - name: Clean Up Keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/hf-release.jks"
